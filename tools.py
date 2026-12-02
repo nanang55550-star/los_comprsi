@@ -1,37 +1,31 @@
 #!/usr/bin/env python3
 """
-tiktok_patcher.py / tools.py
-============================
-TikTok Compression Patcher - Anti-Compression HD Re-encoder v2.1.0
+tiktok_patcher.py
+=================
+TikTok Compression Patcher Pro - Anti-Compression HD Re-encoder & ISOBMFF Patcher v3.0.0
 
-Mengoptimalkan video hasil render (Alight Motion, CapCut, Premiere, After Effects)
-agar tahan terhadap kompresi agresif TikTok, mempertahankan ketajaman detail
-pada 60fps menggunakan H.264 (High Profile) + AAC, dilengkapi dengan:
-- Konfigurasi terpisah (config.py & config.json) yang tersimpan permanen
-- Mode batch multi-video (proses banyak video sekaligus atau ALL)
-- Filter Smart Sharpen (Unsharp mask) khusus anti-blur TikTok
-- Audio Loudness Normalization (standar EBU R128 / TikTok)
-- Deteksi Hardware Acceleration (NVENC, QSV, VideoToolbox, MediaCodec)
-- Re-encode + Crop pintar (cover tanpa distorsi)
-- Stabilisasi video canggih (L1 Trend Filtering / ADMM & Optical Flow)
-- Video Inspector / Analisis detail spesifikasi video
-- Preset kustom buatan pengguna yang bisa disimpan & dimuat kapan saja
-
-Dependensi:
-    - ffmpeg (tersedia di PATH sistem)
-    - opencv-python, numpy, scipy (opsional, untuk stabilisasi video)
+Peningkatan v3.0.0:
+- Binary ISOBMFF MP4 Container Patcher (meniru arsitektur Clean TikTok 1080p Uploader):
+  * Zeroing 32-byte compressorname pada atom stsd (avc1/hvc1) -> hapus jejak Lavc/x264
+  * Zeroing timestamps pada mvhd, tkhd, dan mdhd
+  * Injeksi bersih metadata QuickTime (udta -> meta -> ilst -> ©too = "QuickTime Master")
+  * Rekalkulasi presisi offset chunk (stco / co64) dengan layout FastStart
+- Penyeragaman timescale kontainer (-video_track_timescale 1000) & audio 48kHz
+- Mode kilat "Container Patch Only" (-c copy + Binary Patch) tanpa re-encode untuk file 50+ Mbps
+- Perbaikan bug CLI flag --inspect -i <file> agar langsung mencetak laporan tanpa menu interaktif
 """
 
 import argparse
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
 # Import modul konfigurasi terpisah
 try:
@@ -43,7 +37,6 @@ try:
         config_mgr,
     )
 except ImportError:
-    # Fallback jika dijalankan di direktori berbeda
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from config import (
         CONFIG_FILE_NAME,
@@ -109,11 +102,224 @@ def print_banner() -> None:
     print_box(
         [
             f"{C.CYAN}{C.BOLD}T I K T O K   P A T C H E R   P R O{C.RESET}",
-            f"{C.GRAY}Anti-Compression HD Re-encoder . H.264 + AAC . 60fps{C.RESET}",
-            f"{C.PURPLE}v2.1.0 . Persistent Config . Batch Mode . Smart Filters{C.RESET}",
+            f"{C.GRAY}Anti-Compression HD Re-encoder + ISOBMFF Binary Patcher{C.RESET}",
+            f"{C.PURPLE}v3.0.0 . FastStart . Timescale 1000 . Zero Lavc . QuickTime Tag{C.RESET}",
         ],
         color=C.MAGENTA,
     )
+
+
+# =============================================================================
+# BINARY ISOBMFF MP4 CONTAINER PATCHER (ADOPSI EKSTENSI v3.2.1)
+# =============================================================================
+
+CONTAINER_BOXES = {
+    b"moov", b"trak", b"mdia", b"minf", b"stbl", b"edts", b"udta", b"ilst", b"dinf"
+}
+
+
+def _make_box(box_type: bytes, payload: bytes) -> bytes:
+    size = 8 + len(payload)
+    if size > 0xFFFFFFFF:
+        return struct.pack(">I4sQ", 1, box_type, size + 8) + payload
+    return struct.pack(">I4s", size, box_type) + payload
+
+
+def _make_full_box(box_type: bytes, version: int, flags: int, payload: bytes) -> bytes:
+    vf = struct.pack(">I", ((version & 0xFF) << 24) | (flags & 0xFFFFFF))
+    return _make_box(box_type, vf + payload)
+
+
+def _build_quicktime_udta(encoder_name: str = "QuickTime Master") -> bytes:
+    """Membangun atom udta -> meta -> ilst -> ©too berisi QuickTime Master."""
+    data_payload = struct.pack(">II", 1, 0) + encoder_name.encode("utf-8")
+    data_box = _make_box(b"data", data_payload)
+    too_box = _make_box(b"\xa9too", data_box)
+    ilst_box = _make_box(b"ilst", too_box)
+    hdlr_payload = b"\x00" * 4 + b"mdirappl" + b"\x00" * 13
+    hdlr_box = _make_full_box(b"hdlr", 0, 0, hdlr_payload)
+    meta_box = _make_full_box(b"meta", 0, 0, hdlr_box + ilst_box)
+    return _make_box(b"udta", meta_box)
+
+
+def _parse_top_boxes(buf: bytes) -> List[Tuple[bytes, int, int, int]]:
+    """Return list of (box_type, box_start, header_size, box_end)."""
+    boxes = []
+    pos = 0
+    n = len(buf)
+    while pos + 8 <= n:
+        size = struct.unpack(">I", buf[pos : pos + 4])[0]
+        btype = buf[pos + 4 : pos + 8]
+        hdr = 8
+        if size == 1:
+            if pos + 16 > n:
+                break
+            size = struct.unpack(">Q", buf[pos + 8 : pos + 16])[0]
+            hdr = 16
+        elif size == 0:
+            size = n - pos
+        if size < hdr or pos + size > n:
+            break
+        boxes.append((btype, pos, hdr, pos + size))
+        pos += size
+    return boxes
+
+
+def _sanitize_moov_tree(data: bytes, delta_offset: int) -> bytes:
+    """Membersihkan stsd compressorname, zero timestamps, injeksi udta, dan geser stco/co64."""
+    out = bytearray()
+    pos = 0
+    n = len(data)
+    while pos + 8 <= n:
+        size = struct.unpack(">I", data[pos : pos + 4])[0]
+        btype = data[pos + 4 : pos + 8]
+        hdr = 8
+        if size == 1:
+            if pos + 16 > n:
+                break
+            size = struct.unpack(">Q", data[pos + 8 : pos + 16])[0]
+            hdr = 16
+        elif size == 0:
+            size = n - pos
+        if size < hdr or pos + size > n:
+            out.extend(data[pos:])
+            break
+
+        payload = bytearray(data[pos + hdr : pos + size])
+
+        if btype == b"udta":
+            # Buang udta lama (sering berisi jejak Lavf/FFmpeg), diganti di root moov
+            pos += size
+            continue
+
+        elif btype == b"mvhd" and len(payload) >= 20:
+            ver = payload[0]
+            if ver == 0:
+                payload[4:12] = b"\x00" * 8  # creation & modification time = 0
+            elif ver == 1 and len(payload) >= 32:
+                payload[4:20] = b"\x00" * 16
+
+        elif btype == b"tkhd" and len(payload) >= 20:
+            ver = payload[0]
+            if ver == 0:
+                payload[4:12] = b"\x00" * 8
+            elif ver == 1 and len(payload) >= 32:
+                payload[4:20] = b"\x00" * 16
+
+        elif btype == b"mdhd" and len(payload) >= 20:
+            ver = payload[0]
+            if ver == 0:
+                payload[4:12] = b"\x00" * 8
+            elif ver == 1 and len(payload) >= 32:
+                payload[4:20] = b"\x00" * 16
+
+        elif btype == b"stsd" and len(payload) >= 16:
+            # VisualSampleEntry (avc1/hvc1/mp4v): offset 8 (entry start) + 50..82 = 32-byte compressorname
+            entry_count = struct.unpack(">I", payload[4:8])[0]
+            epos = 8
+            for _ in range(entry_count):
+                if epos + 8 > len(payload):
+                    break
+                esize = struct.unpack(">I", payload[epos : epos + 4])[0]
+                etype = bytes(payload[epos + 4 : epos + 8])
+                if esize < 8 or epos + esize > len(payload):
+                    break
+                if etype in (b"avc1", b"avc3", b"hvc1", b"hev1", b"mp4v") and esize >= 82:
+                    payload[epos + 50 : epos + 82] = b"\x00" * 32
+                epos += esize
+
+        elif btype == b"stco" and len(payload) >= 8:
+            count = struct.unpack(">I", payload[4:8])[0]
+            for i in range(count):
+                off_pos = 8 + i * 4
+                if off_pos + 4 <= len(payload):
+                    old_off = struct.unpack(">I", payload[off_pos : off_pos + 4])[0]
+                    new_off = max(0, old_off + delta_offset)
+                    payload[off_pos : off_pos + 4] = struct.pack(">I", new_off)
+
+        elif btype == b"co64" and len(payload) >= 8:
+            count = struct.unpack(">I", payload[4:8])[0]
+            for i in range(count):
+                off_pos = 8 + i * 8
+                if off_pos + 8 <= len(payload):
+                    old_off = struct.unpack(">Q", payload[off_pos : off_pos + 8])[0]
+                    new_off = max(0, old_off + delta_offset)
+                    payload[off_pos : off_pos + 8] = struct.pack(">Q", new_off)
+
+        elif btype in CONTAINER_BOXES:
+            payload = bytearray(_sanitize_moov_tree(bytes(payload), delta_offset))
+
+        out.extend(_make_box(btype, bytes(payload)))
+        pos += size
+
+    return bytes(out)
+
+
+def patch_mp4_binary(mp4_path: Path, encoder_tag: str = "QuickTime Master") -> bool:
+    """Melakukan binary patching kontainer MP4 (FastStart + Zero Lavc + QuickTime Master)."""
+    raw = mp4_path.read_bytes()
+    boxes = _parse_top_boxes(raw)
+    if not boxes:
+        return False
+
+    ftyp_bytes = b""
+    moov_bytes = b""
+    mdat_chunks: List[Tuple[bytes, int]] = []
+    other_boxes: List[bytes] = []
+
+    for btype, start, _hdr, end in boxes:
+        chunk = raw[start:end]
+        if btype == b"ftyp":
+            ftyp_bytes = chunk
+        elif btype == b"moov":
+            moov_bytes = chunk
+        elif btype == b"mdat":
+            mdat_chunks.append((chunk, start))
+        elif btype == b"free":
+            continue
+        else:
+            other_boxes.append(chunk)
+
+    if not moov_bytes or not mdat_chunks:
+        return False
+
+    # Ekstrak payload moov
+    moov_hdr = 16 if struct.unpack(">I", moov_bytes[:4])[0] == 1 else 8
+    moov_inner = moov_bytes[moov_hdr:]
+
+    # Pass 1: Bangun moov baru untuk mengukur ukuran pasti
+    udta_box = _build_quicktime_udta(encoder_tag)
+    pass1_inner = _sanitize_moov_tree(moov_inner, 0) + udta_box
+    pass1_moov = _make_box(b"moov", pass1_inner)
+
+    free_box = _make_box(b"free", b"\x00" * 16)
+    prefix_bytes = ftyp_bytes + pass1_moov + free_box + b"".join(other_boxes)
+    new_mdat_start = len(prefix_bytes)
+    old_mdat_start = mdat_chunks[0][1]
+    delta = new_mdat_start - old_mdat_start
+
+    # Pass 2: Bangun ulang moov dengan delta offset chunk yang presisi
+    final_inner = _sanitize_moov_tree(moov_inner, delta) + udta_box
+    final_moov = _make_box(b"moov", final_inner)
+
+    # Jika panjang header moov berubah antara 32-bit vs 64-bit, koreksi sekali lagi
+    if len(final_moov) != len(pass1_moov):
+        delta += len(final_moov) - len(pass1_moov)
+        final_inner = _sanitize_moov_tree(moov_inner, delta) + udta_box
+        final_moov = _make_box(b"moov", final_inner)
+
+    tmp_path = mp4_path.with_suffix(".tmp.mp4")
+    with open(tmp_path, "wb") as f:
+        f.write(ftyp_bytes)
+        f.write(final_moov)
+        f.write(free_box)
+        for ob in other_boxes:
+            f.write(ob)
+        for mchunk, _ in mdat_chunks:
+            f.write(mchunk)
+
+    tmp_path.replace(mp4_path)
+    return True
 
 
 # =============================================================================
@@ -160,7 +366,6 @@ def get_environment_label() -> str:
 
 
 def validate_input_file(path: Path) -> Tuple[bool, Optional[str]]:
-    """Validasi keberadaan & izin baca file input. Return (ok, pesan_error)."""
     if not path.is_file():
         return False, f"File tidak ditemukan: {path}"
     if not os.access(path, os.R_OK):
@@ -183,7 +388,6 @@ KNOWN_ENCODERS = {
 
 
 def detect_available_encoders(ffmpeg_bin: str) -> List[str]:
-    """Mendeteksi encoder H.264 yang didukung oleh binary ffmpeg saat ini."""
     available = ["libx264"]
     try:
         res = subprocess.run(
@@ -252,7 +456,6 @@ def get_file_stats(ffmpeg_bin: str, path: Path) -> dict:
 
 
 def get_video_dimensions(ffmpeg_bin: str, path: Path) -> Tuple[Optional[int], Optional[int]]:
-    """Ambil width x height video dari metadata 'ffmpeg -i'."""
     try:
         result = subprocess.run(
             [ffmpeg_bin, "-i", str(path)],
@@ -270,7 +473,6 @@ def get_video_dimensions(ffmpeg_bin: str, path: Path) -> Tuple[Optional[int], Op
 
 
 def inspect_video_detailed(ffmpeg_bin: str, path: Path) -> dict:
-    """Membaca detail teknis video (codec, resolusi, fps, audio, bitrate)."""
     info = {
         "path": path,
         "name": path.name,
@@ -286,6 +488,8 @@ def inspect_video_detailed(ffmpeg_bin: str, path: Path) -> dict:
         "a_codec": None,
         "a_rate": None,
         "a_channels": None,
+        "encoder_tag": None,
+        "faststart": False,
     }
     try:
         res = subprocess.run(
@@ -297,7 +501,6 @@ def inspect_video_detailed(ffmpeg_bin: str, path: Path) -> dict:
         )
         out = res.stdout
 
-        # Durasi & Total Bitrate
         dur_match = DURATION_RE.search(out)
         if dur_match:
             h, m, s = dur_match.groups()
@@ -305,7 +508,6 @@ def inspect_video_detailed(ffmpeg_bin: str, path: Path) -> dict:
             if info["duration"]:
                 info["bitrate"] = (info["size"] * 8) / info["duration"]
 
-        # Video stream
         v_match = re.search(r"Stream #\d+:\d+.*?: Video: ([^,\n]+), ([^,\n]+), (\d{2,5})x(\d{2,5})", out)
         if v_match:
             info["v_codec"] = v_match.group(1).strip()
@@ -320,12 +522,23 @@ def inspect_video_detailed(ffmpeg_bin: str, path: Path) -> dict:
         if fps_match:
             info["fps"] = float(fps_match.group(1))
 
-        # Audio stream
         a_match = re.search(r"Stream #\d+:\d+.*?: Audio: ([^,\n]+), (\d+ Hz), ([^,\n]+)", out)
         if a_match:
             info["a_codec"] = a_match.group(1).strip()
             info["a_rate"] = a_match.group(2).strip()
             info["a_channels"] = a_match.group(3).strip()
+
+        enc_match = re.search(r"encoder\s*:\s*([^\n]+)", out, re.IGNORECASE)
+        if enc_match:
+            info["encoder_tag"] = enc_match.group(1).strip()
+
+        # Cek posisi atom moov vs mdat
+        with open(path, "rb") as f:
+            head_buf = f.read(65536)
+        boxes = _parse_top_boxes(head_buf)
+        btypes = [b[0] for b in boxes]
+        if b"moov" in btypes and (b"mdat" not in btypes or btypes.index(b"moov") < btypes.index(b"mdat")):
+            info["faststart"] = True
 
     except Exception:
         pass
@@ -358,18 +571,15 @@ def parse_rate_value(raw: str) -> Optional[str]:
 
 
 def build_filter_chain(extra_vf: Optional[List[str]] = None) -> List[str]:
-    """Membangun rantai filter video (-vf) berdasarkan setting aktif."""
     s = config_mgr.encode_settings
     vf_list = []
     if extra_vf:
         vf_list.extend(extra_vf)
 
-    # Force framerate (mis. 60fps)
     force_fps = int(s.get("force_fps", 0))
     if force_fps > 0:
         vf_list.append(f"fps={force_fps}")
 
-    # Smart sharpening (Unsharp filter anti-blur)
     if s.get("sharpen", False):
         st = s.get("sharpen_strength", "0.7")
         vf_list.append(f"unsharp=5:5:{st}:5:5:0.0")
@@ -378,28 +588,22 @@ def build_filter_chain(extra_vf: Optional[List[str]] = None) -> List[str]:
 
 
 def build_audio_args() -> List[str]:
-    """Membangun argumen audio termasuk Loudness Normalization jika aktif."""
     s = config_mgr.encode_settings
-    args = ["-c:a", "aac", "-b:a", s.get("audio_bitrate", "256k")]
+    args = ["-c:a", "aac", "-b:a", s.get("audio_bitrate", "256k"), "-ar", "48000"]
     if s.get("normalize_audio", False):
         args.extend(["-af", "loudnorm=I=-14:TP=-1.5:LRA=11"])
     return args
 
 
 def h264_encode_args(extra_vf: Optional[List[str]] = None) -> List[str]:
-    """Argumen encode H.264 + AAC lengkap untuk Patch & Crop.
-    Mendukung konfigurasi tersimpan, hardware encoder, dan smart filter."""
     s = config_mgr.encode_settings
     encoder = s.get("encoder", "libx264")
-
     cmd = []
 
-    # Filter video (-vf) jika ada
     vf_chain = build_filter_chain(extra_vf)
     if vf_chain:
         cmd.extend(["-vf", ",".join(vf_chain)])
 
-    # Video Codec Arguments
     if encoder == "h264_nvenc":
         cmd.extend([
             "-c:v", "h264_nvenc",
@@ -432,7 +636,6 @@ def h264_encode_args(extra_vf: Optional[List[str]] = None) -> List[str]:
             "-g", str(s.get("gop", 60)),
         ])
     else:
-        # Default libx264 (CPU - highest compatibility and compression efficiency)
         cmd.extend([
             "-c:v", "libx264",
             "-preset", s.get("preset", "slow"),
@@ -448,19 +651,32 @@ def h264_encode_args(extra_vf: Optional[List[str]] = None) -> List[str]:
             "-bf", "2",
         ])
 
-    # Audio Arguments
     cmd.extend(build_audio_args())
 
-    # Metadata & Container optimization
     if s.get("strip_metadata", True):
         cmd.extend(["-map_metadata", "-1"])
-    cmd.extend(["-movflags", "+faststart"])
+    cmd.extend([
+        "-video_track_timescale", "1000",
+        "-movflags", "+faststart",
+    ])
 
     return cmd
 
 
 def build_ffmpeg_cmd(ffmpeg_bin: str, input_path: Path, output_path: Path) -> List[str]:
     return [ffmpeg_bin, "-y", "-i", str(input_path), *h264_encode_args(), str(output_path)]
+
+
+def build_remux_cmd(ffmpeg_bin: str, input_path: Path, output_path: Path) -> List[str]:
+    """Remux tanpa re-encode (-c copy) + FastStart + Timescale 1000."""
+    return [
+        ffmpeg_bin, "-y", "-i", str(input_path),
+        "-c", "copy",
+        "-map_metadata", "-1",
+        "-video_track_timescale", "1000",
+        "-movflags", "+faststart",
+        str(output_path),
+    ]
 
 
 def run_ffmpeg_encode(cmd: List[str], duration: Optional[float]) -> str:
@@ -524,13 +740,11 @@ VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".3gp", ".ts", ".
 
 
 def get_central_dir() -> Path:
-    """Folder pusat: diambil dari ConfigManager (bisa di-override user)."""
     return config_mgr.get_central_dir()
 
 
 def list_video_files(directory: Path) -> List[Path]:
-    """Daftar video mentah di folder pusat (file hasil encode disembunyikan)."""
-    hidden_prefixes = ("encode_", "stabil_", "crop_")
+    hidden_prefixes = ("encode_", "stabil_", "crop_", "patched_")
     try:
         files = [
             f for f in directory.iterdir()
@@ -544,7 +758,6 @@ def list_video_files(directory: Path) -> List[Path]:
 
 
 def trigger_media_scan(file_path: Path) -> Tuple[bool, Optional[str]]:
-    """Memicu media scan agar file muncul di Galeri / File Manager Android."""
     if shutil.which("termux-media-scan"):
         try:
             subprocess.run(
@@ -591,7 +804,7 @@ def print_summary(input_path: Path, output_path: Path, in_stats: dict, out_stats
     sign = "+" if delta_pct >= 0 else ""
 
     print()
-    print_box([f"{C.CYAN}{C.BOLD}RINGKASAN HASIL ENCODING{C.RESET}"], color=C.CYAN)
+    print_box([f"{C.CYAN}{C.BOLD}RINGKASAN HASIL ENCODING & BINARY PATCH{C.RESET}"], color=C.CYAN)
     print(f"  {C.GRAY}File Asal    :{C.RESET} {input_path.name}")
     print(f"  {C.GRAY}File Hasil   :{C.RESET} {output_path.name}")
     print(f"  {C.GRAY}{'─' * 56}{C.RESET}")
@@ -601,45 +814,64 @@ def print_summary(input_path: Path, output_path: Path, in_stats: dict, out_stats
     print(f"  {C.GRAY}{'─' * 56}{C.RESET}")
     print(f"  {C.CYAN}Bitrate Asal :{C.RESET} {human_bitrate(in_stats['bitrate'])}")
     print(f"  {C.MAGENTA}Bitrate Hasil:{C.RESET} {human_bitrate(out_stats['bitrate'])}")
+    print(f"  {C.GREEN}Container    :{C.RESET} FastStart + Timescale 1000 + QuickTime Master (Lavc Stripped)")
     print()
 
 
 # =============================================================================
-# PROSES UTAMA (PATCH VIDEO)
+# PROSES UTAMA (PATCH VIDEO & CONTAINER-ONLY)
 # =============================================================================
 
 
-def process_video(ffmpeg_bin: str, input_path: Path, output_name: Optional[str] = None) -> Path:
+def process_video(
+    ffmpeg_bin: str,
+    input_path: Path,
+    output_name: Optional[str] = None,
+    container_only: bool = False,
+) -> Path:
     out_dir = get_central_dir()
+    prefix = "patched_" if container_only else "encode_"
     if output_name:
         out_name = output_name if output_name.lower().endswith(".mp4") else f"{output_name}.mp4"
     else:
-        out_name = f"encode_{input_path.stem}.mp4"
+        out_name = f"{prefix}{input_path.stem}.mp4"
     output_path = out_dir / out_name
 
     print()
-    print_box([f"{C.CYAN}{C.BOLD}MEMULAI ENCODING TIKTOK PATCH{C.RESET}"], color=C.CYAN)
+    title = "CONTAINER PATCH KILAT (TANPA RE-ENCODE)" if container_only else "ENCODING + ISOBMFF BINARY PATCH"
+    print_box([f"{C.CYAN}{C.BOLD}{title}{C.RESET}"], color=C.CYAN)
     print_tag("INFO", f"Input  : {input_path.name}", C.CYAN)
     print_tag("INFO", f"Output : {output_path.name}", C.CYAN)
-    cfg = config_mgr.encode_settings
-    print_tag(
-        "CONF",
-        f"Bitrate: {cfg.get('bitrate')} | FPS: {cfg.get('force_fps') or 'Asli'} | "
-        f"Sharpen: {'ON' if cfg.get('sharpen') else 'OFF'} | "
-        f"Normalize Audio: {'ON' if cfg.get('normalize_audio') else 'OFF'}",
-        C.PURPLE,
-    )
+    if not container_only:
+        cfg = config_mgr.encode_settings
+        print_tag(
+            "CONF",
+            f"Bitrate: {cfg.get('bitrate')} | FPS: {cfg.get('force_fps') or 'Asli'} | "
+            f"Sharpen: {'ON' if cfg.get('sharpen') else 'OFF'} | "
+            f"Normalize Audio: {'ON' if cfg.get('normalize_audio') else 'OFF'}",
+            C.PURPLE,
+        )
     print()
 
     in_stats = get_file_stats(ffmpeg_bin, input_path)
-    cmd = build_ffmpeg_cmd(ffmpeg_bin, input_path, output_path)
+    cmd = (
+        build_remux_cmd(ffmpeg_bin, input_path, output_path)
+        if container_only
+        else build_ffmpeg_cmd(ffmpeg_bin, input_path, output_path)
+    )
     run_ffmpeg_encode(cmd, in_stats["duration"])
 
     if not output_path.is_file():
         raise RuntimeError("File output tidak ditemukan setelah proses ffmpeg selesai.")
 
+    print_tag("BIN", "Menerapkan ISOBMFF binary patch (Zero Lavc stsd + QuickTime Master)...", C.PURPLE)
+    patched_ok = patch_mp4_binary(output_path)
+    if patched_ok:
+        print_tag("OK", "Binary container MP4 berhasil di-patch.", C.GREEN)
+    else:
+        print_tag("WARN", "Binary patch dilewati (struktur atom non-standar).", C.YELLOW)
+
     out_stats = get_file_stats(ffmpeg_bin, output_path)
-    print_tag("OK", "Encoding selesai.", C.GREEN)
     print_summary(input_path, output_path, in_stats, out_stats)
 
     scanned, method = trigger_media_scan(output_path)
@@ -733,8 +965,10 @@ def crop_video(ffmpeg_bin: str, input_path: Path, ratio_key: str) -> Path:
     if not output_path.is_file():
         raise RuntimeError("File output tidak ditemukan setelah proses ffmpeg selesai.")
 
+    patch_mp4_binary(output_path)
+
     out_stats = get_file_stats(ffmpeg_bin, output_path)
-    print_tag("OK", "Re-encode + crop selesai.", C.GREEN)
+    print_tag("OK", "Re-encode + crop + binary patch selesai.", C.GREEN)
     print_summary(input_path, output_path, in_stats, out_stats)
 
     scanned, method = trigger_media_scan(output_path)
@@ -801,6 +1035,9 @@ def stab_encode_args() -> List[str]:
         "-bf", "2",
         "-c:a", "aac",
         "-b:a", s.get("audio_bitrate", "192k"),
+        "-ar", "48000",
+        "-map_metadata", "-1",
+        "-video_track_timescale", "1000",
         "-movflags", "+faststart",
     ]
 
@@ -1150,9 +1387,11 @@ def stabilize_video(ffmpeg_bin: str, input_path: Path, mode: str) -> Path:
     if not output_path.is_file():
         raise RuntimeError("File output tidak ditemukan setelah proses selesai.")
 
+    patch_mp4_binary(output_path)
+
     in_stats = get_file_stats(ffmpeg_bin, input_path)
     out_stats = get_file_stats(ffmpeg_bin, output_path)
-    print_tag("OK", "Stabilisasi selesai.", C.GREEN)
+    print_tag("OK", "Stabilisasi + binary patch selesai.", C.GREEN)
     print_summary(input_path, output_path, in_stats, out_stats)
 
     scanned, method = trigger_media_scan(output_path)
@@ -1169,12 +1408,6 @@ def stabilize_video(ffmpeg_bin: str, input_path: Path, mode: str) -> Path:
 
 
 def pick_videos_interactive(central_dir: Path) -> List[Path]:
-    """Menampilkan daftar video di folder pusat dengan dukungan:
-    - Satu file (misal: '1')
-    - Beberapa file (misal: '1, 3, 5' atau '1-4')
-    - Semua file ('all' atau 'a')
-    - Path file eksternal langsung (drag and drop)
-    """
     videos = list_video_files(central_dir)
 
     print()
@@ -1207,7 +1440,6 @@ def pick_videos_interactive(central_dir: Path) -> List[Path]:
     if sel_raw in ("", "0"):
         return []
 
-    # Cek jika input adalah path langsung ke file di disk
     direct_p = Path(sel_raw.strip("'\"")).expanduser()
     if direct_p.is_file():
         ok, err = validate_input_file(direct_p)
@@ -1221,11 +1453,9 @@ def pick_videos_interactive(central_dir: Path) -> List[Path]:
         print_tag("WARN", "Tidak ada video di folder pusat untuk dipilih dengan nomor.", C.YELLOW)
         return []
 
-    # Semua file
     if sel_raw.lower() in ("all", "a", "*"):
         return list(videos)
 
-    # Parsing nomor, comma, range (mis. 1, 3, 5 atau 1-3)
     selected_indices = set()
     parts = re.split(r"[\s,]+", sel_raw)
     for part in parts:
@@ -1243,7 +1473,6 @@ def pick_videos_interactive(central_dir: Path) -> List[Path]:
             if 1 <= i <= len(videos):
                 selected_indices.add(i - 1)
         else:
-            # Cari berdasarkan substring nama file
             found = False
             for v_idx, v_file in enumerate(videos):
                 if part.lower() in v_file.name.lower():
@@ -1256,8 +1485,7 @@ def pick_videos_interactive(central_dir: Path) -> List[Path]:
         print_tag("WARN", "Tidak ada video yang valid dipilih.", C.YELLOW)
         return []
 
-    chosen = [videos[i] for i in sorted(selected_indices)]
-    return chosen
+    return [videos[i] for i in sorted(selected_indices)]
 
 
 # =============================================================================
@@ -1277,10 +1505,11 @@ def print_current_encode_settings() -> None:
             f"{C.CYAN}{C.BOLD}SETTING ENCODE - PATCH & CROP{C.RESET}",
             f"{C.GRAY}Encoder/Preset/Prof  : {s.get('encoder')} / {s.get('preset')} / {s.get('profile')} (Lvl {s.get('level')}){C.RESET}",
             f"{C.GRAY}Video Bitrate        : {s.get('bitrate')} (max {s.get('maxrate')}, buf {s.get('bufsize')}, GOP {s.get('gop')}){C.RESET}",
-            f"{C.GRAY}Audio Bitrate        : {s.get('audio_bitrate')}{C.RESET}",
+            f"{C.GRAY}Audio Bitrate        : {s.get('audio_bitrate')} @ 48kHz{C.RESET}",
             f"{C.GRAY}Target Framerate     : {fps_text}{C.RESET}",
             f"{C.GRAY}Smart Sharpening     : {sharpen_text}{C.RESET}",
             f"{C.GRAY}Audio Loudnorm (EBU) : {loudnorm_text}{C.RESET}",
+            f"{C.GRAY}Binary ISOBMFF Patch : [AKTIF] (Timescale 1000 + Zero Lavc + QuickTime Master){C.RESET}",
             f"{C.GRAY}Bersihkan Metadata   : {meta_text}{C.RESET}",
         ],
         color=C.PURPLE,
@@ -1655,11 +1884,9 @@ def stab_settings_menu() -> None:
 
 
 def config_management_menu() -> None:
-    """Menu khusus untuk mengelola file config, folder pusat kustom, dan preset buatan pengguna."""
     while True:
         cfg_path = config_mgr.config_path
         presets = config_mgr.custom_presets
-        central_override = config_mgr.data.get("central_dir_override", "")
 
         print()
         print_box(
@@ -1762,38 +1989,45 @@ def config_management_menu() -> None:
 # =============================================================================
 
 
+def print_single_video_inspection(ffmpeg_bin: str, target: Path) -> None:
+    print()
+    info = inspect_video_detailed(ffmpeg_bin, target)
+    print_box(
+        [
+            f"{C.CYAN}{C.BOLD}DETAIL SPESIFIKASI VIDEO{C.RESET}",
+            f"{C.WHITE}{info['name']}{C.RESET}",
+        ],
+        color=C.CYAN,
+    )
+    print(f"  {C.GRAY}Ukuran File     :{C.RESET} {human_size(info['size'])}")
+    dur_str = f"{info['duration']:.2f} detik" if info["duration"] else "N/A"
+    print(f"  {C.GRAY}Durasi          :{C.RESET} {dur_str}")
+    print(f"  {C.GRAY}Total Bitrate   :{C.RESET} {human_bitrate(info['bitrate'])}")
+    print(f"  {C.GRAY}{'─' * 50}{C.RESET}")
+    res_str = f"{info['width']}x{info['height']} ({info['aspect']})" if info["width"] else "N/A"
+    print(f"  {C.CYAN}Resolusi & Rasio:{C.RESET} {res_str}")
+    fps_str = f"{info['fps']} fps" if info["fps"] else "N/A"
+    print(f"  {C.CYAN}Framerate (FPS) :{C.RESET} {fps_str}")
+    print(f"  {C.CYAN}Video Codec     :{C.RESET} {info['v_codec'] or 'N/A'}")
+    print(f"  {C.CYAN}Format Pixel    :{C.RESET} {info['pix_fmt'] or 'N/A'}")
+    print(f"  {C.GRAY}{'─' * 50}{C.RESET}")
+    print(f"  {C.MAGENTA}Audio Codec     :{C.RESET} {info['a_codec'] or 'N/A'}")
+    print(f"  {C.MAGENTA}Sample Rate     :{C.RESET} {info['a_rate'] or 'N/A'}")
+    print(f"  {C.MAGENTA}Channel Audio   :{C.RESET} {info['a_channels'] or 'N/A'}")
+    print(f"  {C.GRAY}{'─' * 50}{C.RESET}")
+    fs_str = f"{C.GREEN}YA (moov di awal){C.RESET}" if info["faststart"] else f"{C.YELLOW}TIDAK (moov di akhir){C.RESET}"
+    print(f"  {C.PURPLE}FastStart Ready :{C.RESET} {fs_str}")
+    print(f"  {C.PURPLE}Encoder Tag     :{C.RESET} {info['encoder_tag'] or 'Kosong / Netral'}")
+    print()
+
+
 def video_inspector_menu(ffmpeg_bin: str) -> None:
     central_dir = get_central_dir()
     vids = pick_videos_interactive(central_dir)
     if not vids:
         return
-
     for target in vids:
-        print()
-        info = inspect_video_detailed(ffmpeg_bin, target)
-        print_box(
-            [
-                f"{C.CYAN}{C.BOLD}DETAIL SPESIFIKASI VIDEO{C.RESET}",
-                f"{C.WHITE}{info['name']}{C.RESET}",
-            ],
-            color=C.CYAN,
-        )
-        print(f"  {C.GRAY}Ukuran File     :{C.RESET} {human_size(info['size'])}")
-        dur_str = f"{info['duration']:.2f} detik" if info["duration"] else "N/A"
-        print(f"  {C.GRAY}Durasi          :{C.RESET} {dur_str}")
-        print(f"  {C.GRAY}Total Bitrate   :{C.RESET} {human_bitrate(info['bitrate'])}")
-        print(f"  {C.GRAY}{'─' * 50}{C.RESET}")
-        res_str = f"{info['width']}x{info['height']} ({info['aspect']})" if info["width"] else "N/A"
-        print(f"  {C.CYAN}Resolusi & Rasio:{C.RESET} {res_str}")
-        fps_str = f"{info['fps']} fps" if info["fps"] else "N/A"
-        print(f"  {C.CYAN}Framerate (FPS) :{C.RESET} {fps_str}")
-        print(f"  {C.CYAN}Video Codec     :{C.RESET} {info['v_codec'] or 'N/A'}")
-        print(f"  {C.CYAN}Format Pixel    :{C.RESET} {info['pix_fmt'] or 'N/A'}")
-        print(f"  {C.GRAY}{'─' * 50}{C.RESET}")
-        print(f"  {C.MAGENTA}Audio Codec     :{C.RESET} {info['a_codec'] or 'N/A'}")
-        print(f"  {C.MAGENTA}Sample Rate     :{C.RESET} {info['a_rate'] or 'N/A'}")
-        print(f"  {C.MAGENTA}Channel Audio   :{C.RESET} {info['a_channels'] or 'N/A'}")
-        print()
+        print_single_video_inspection(ffmpeg_bin, target)
 
 
 # =============================================================================
@@ -1801,18 +2035,19 @@ def video_inspector_menu(ffmpeg_bin: str) -> None:
 # =============================================================================
 
 
-def run_batch_patch(ffmpeg_bin: str, targets: List[Path]) -> None:
+def run_batch_patch(ffmpeg_bin: str, targets: List[Path], container_only: bool = False) -> None:
     total = len(targets)
     success = 0
     start_all = time.time()
 
     print()
-    print_box([f"{C.CYAN}{C.BOLD}MEMULAI PROSES BATCH ({total} VIDEO){C.RESET}"], color=C.PURPLE)
+    lbl = "BATCH CONTAINER PATCH KILAT" if container_only else "BATCH ENCODE + BINARY PATCH"
+    print_box([f"{C.CYAN}{C.BOLD}MEMULAI {lbl} ({total} VIDEO){C.RESET}"], color=C.PURPLE)
 
     for idx, vid_path in enumerate(targets, start=1):
         print(f"\n{C.YELLOW}{C.BOLD}▶ [{idx}/{total}] Memproses: {vid_path.name}{C.RESET}")
         try:
-            process_video(ffmpeg_bin, vid_path)
+            process_video(ffmpeg_bin, vid_path, container_only=container_only)
             success += 1
         except subprocess.CalledProcessError as e:
             handle_ffmpeg_error(e)
@@ -1873,8 +2108,6 @@ def run_batch_crop(ffmpeg_bin: str, targets: List[Path], ratio_key: str) -> None
 
 
 def interactive_menu(ffmpeg_bin: str) -> None:
-    central_dir = get_central_dir()
-
     while True:
         central_dir = get_central_dir()
         s = config_mgr.encode_settings
@@ -1883,24 +2116,24 @@ def interactive_menu(ffmpeg_bin: str) -> None:
         print()
         print_box(
             [
-                f"{C.CYAN}{C.BOLD}MENU UTAMA - TIKTOK PATCHER PRO{C.RESET}",
+                f"{C.CYAN}{C.BOLD}MENU UTAMA - TIKTOK PATCHER PRO v3.0{C.RESET}",
                 f"{C.GRAY}ffmpeg : {ffmpeg_bin}{C.RESET}",
                 f"{C.GRAY}env    : {get_environment_label()} | config: {CONFIG_FILE_NAME}{C.RESET}",
                 f"{C.GRAY}folder : {central_dir}{C.RESET}",
                 f"{C.GRAY}mode   : {s.get('encoder')} | {s.get('bitrate')} | {fps_info} | "
-                f"Sharp: {'ON' if s.get('sharpen') else 'OFF'} | "
-                f"Loudnorm: {'ON' if s.get('normalize_audio') else 'OFF'}{C.RESET}",
+                f"ISOBMFF Patch: ON{C.RESET}",
             ],
             color=C.PURPLE,
         )
-        print(f"  {C.CYAN}[1]{C.RESET} Patch Video (Anti-Kompresi TikTok - Single / Batch)")
-        print(f"  {C.CYAN}[2]{C.RESET} Re-encode + Crop ke Rasio Tertentu & 1080p")
-        print(f"  {C.CYAN}[3]{C.RESET} Stabilisasi Video (Anti-Goyang Canggih)")
-        print(f"  {C.CYAN}[4]{C.RESET} Pengaturan Encode (Bitrate, FPS, Filter Smart Sharpen, dll)")
-        print(f"  {C.CYAN}[5]{C.RESET} Pengaturan Stabilisasi Video")
-        print(f"  {C.CYAN}[6]{C.RESET} Analisis / Inspector Detail Video")
-        print(f"  {C.CYAN}[7]{C.RESET} Manajemen Konfigurasi & Preset Kustom (Simpan/Muat)")
-        print(f"  {C.CYAN}[8]{C.RESET} Cek Status ffmpeg, Hardware Encoder & Dependensi")
+        print(f"  {C.CYAN}[1]{C.RESET} Re-encode + Binary MP4 Patch (Single / Batch)")
+        print(f"  {C.CYAN}[2]{C.RESET} Container Patch Kilat Tanpa Re-encode (-c copy + ISOBMFF Patch)")
+        print(f"  {C.CYAN}[3]{C.RESET} Re-encode + Crop ke Rasio Tertentu & 1080p")
+        print(f"  {C.CYAN}[4]{C.RESET} Stabilisasi Video (Anti-Goyang Canggih)")
+        print(f"  {C.CYAN}[5]{C.RESET} Pengaturan Encode (Bitrate, FPS, Filter Smart Sharpen, dll)")
+        print(f"  {C.CYAN}[6]{C.RESET} Pengaturan Stabilisasi Video")
+        print(f"  {C.CYAN}[7]{C.RESET} Analisis / Inspector Detail Video & FastStart")
+        print(f"  {C.CYAN}[8]{C.RESET} Manajemen Konfigurasi & Preset Kustom (Simpan/Muat)")
+        print(f"  {C.CYAN}[9]{C.RESET} Cek Status ffmpeg, Hardware Encoder & Dependensi")
         print(f"  {C.CYAN}[0]{C.RESET} Keluar")
         print()
 
@@ -1910,13 +2143,14 @@ def interactive_menu(ffmpeg_bin: str) -> None:
             print()
             break
 
-        if choice == "1":
+        if choice in ("1", "2"):
+            is_container_only = choice == "2"
             targets = pick_videos_interactive(central_dir)
             if not targets:
                 continue
             if len(targets) == 1:
                 try:
-                    process_video(ffmpeg_bin, targets[0])
+                    process_video(ffmpeg_bin, targets[0], container_only=is_container_only)
                 except subprocess.CalledProcessError as e:
                     handle_ffmpeg_error(e)
                 except KeyboardInterrupt:
@@ -1924,9 +2158,9 @@ def interactive_menu(ffmpeg_bin: str) -> None:
                 except Exception as e:
                     print_tag("ERR", f"Terjadi kesalahan: {e}", C.RED)
             else:
-                run_batch_patch(ffmpeg_bin, targets)
+                run_batch_patch(ffmpeg_bin, targets, container_only=is_container_only)
 
-        elif choice == "2":
+        elif choice == "3":
             targets = pick_videos_interactive(central_dir)
             if not targets:
                 continue
@@ -1962,7 +2196,7 @@ def interactive_menu(ffmpeg_bin: str) -> None:
             else:
                 run_batch_crop(ffmpeg_bin, targets, ratio_key)
 
-        elif choice == "3":
+        elif choice == "4":
             ok_deps, missing = check_stabilization_deps()
             if not ok_deps:
                 print_tag(
@@ -2001,19 +2235,19 @@ def interactive_menu(ffmpeg_bin: str) -> None:
                 except Exception as e:
                     print_tag("ERR", f"Gagal stabilisasi {t_vid.name}: {e}", C.RED)
 
-        elif choice == "4":
+        elif choice == "5":
             settings_menu(ffmpeg_bin)
 
-        elif choice == "5":
+        elif choice == "6":
             stab_settings_menu()
 
-        elif choice == "6":
+        elif choice == "7":
             video_inspector_menu(ffmpeg_bin)
 
-        elif choice == "7":
+        elif choice == "8":
             config_management_menu()
 
-        elif choice == "8":
+        elif choice == "9":
             print_tag("OK", f"ffmpeg terdeteksi di: {ffmpeg_bin}", C.GREEN)
             ver = get_ffmpeg_version(ffmpeg_bin)
             if ver:
@@ -2047,15 +2281,13 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         prog="tiktok_patcher.py",
         description=(
-            "TikTok Compression Patcher Pro - Anti-Compression HD Re-encoder v2.1.0. "
-            "Mengoptimalkan video agar lolos dari kompresi agresif TikTok. "
-            "Mendukung konfigurasi terpisah, batch multi-video, dan smart sharpening."
+            "TikTok Compression Patcher Pro v3.0.0 - Anti-Compression HD Re-encoder & ISOBMFF Binary Patcher."
         ),
     )
-    parser.add_argument("-i", "--input", type=str, help="Path file video input atau folder")
+    parser.add_argument("-i", "--input", type=str, help="Path file video input")
     parser.add_argument(
-        "-m", "--mode", type=str, choices=["patch"], default="patch",
-        help="Mode pemrosesan",
+        "-m", "--mode", type=str, choices=["patch", "container"], default="patch",
+        help="Mode pemrosesan: 'patch' (re-encode + binary patch) atau 'container' (patch kilat tanpa re-encode)",
     )
     parser.add_argument(
         "-o", "--output", type=str, default=None,
@@ -2070,7 +2302,7 @@ def main() -> None:
         help="Re-encode + crop ke rasio target (1080p)",
     )
     parser.add_argument(
-        "--inspect", action="store_true", help="Analisis detail spesifikasi video"
+        "--inspect", action="store_true", help="Analisis detail spesifikasi video & status FastStart"
     )
     parser.add_argument(
         "--batch-all", action="store_true", help="Proses seluruh video di folder pusat"
@@ -2094,7 +2326,6 @@ def main() -> None:
         print_tag("OK", "Konfigurasi telah direset ke default awal.", C.GREEN)
         sys.exit(0)
 
-    # Terapkan CLI flags ke config jika ada
     if args.sharpen:
         config_mgr.encode_settings["sharpen"] = True
     if args.normalize_audio:
@@ -2105,17 +2336,17 @@ def main() -> None:
     ffmpeg_bin = check_ffmpeg()
     if not ffmpeg_bin:
         print_tag("ERR", "Binary 'ffmpeg' tidak ditemukan di PATH sistem.", C.RED)
-        print(f"  {C.GRAY}Pasang terlebih dahulu:{C.RESET}")
-        print(f"  {C.GRAY}. Termux           : pkg install ffmpeg{C.RESET}")
-        print(f"  {C.GRAY}. Debian/Ubuntu    : sudo apt install ffmpeg{C.RESET}")
-        print(f"  {C.GRAY}. macOS (Homebrew) : brew install ffmpeg{C.RESET}")
         sys.exit(1)
 
     central_dir = get_central_dir()
 
     if args.inspect and args.input:
         inspect_path = Path(args.input).expanduser()
-        video_inspector_menu(ffmpeg_bin)
+        ok, err_msg = validate_input_file(inspect_path)
+        if not ok:
+            print_tag("ERR", err_msg, C.RED)
+            sys.exit(1)
+        print_single_video_inspection(ffmpeg_bin, inspect_path)
         sys.exit(0)
 
     if args.batch_all:
@@ -2123,7 +2354,7 @@ def main() -> None:
         if not vids:
             print_tag("WARN", f"Tidak ada video di {central_dir}", C.YELLOW)
             sys.exit(0)
-        run_batch_patch(ffmpeg_bin, vids)
+        run_batch_patch(ffmpeg_bin, vids, container_only=(args.mode == "container"))
         sys.exit(0)
 
     if args.input:
@@ -2142,7 +2373,12 @@ def main() -> None:
                     sys.exit(1)
                 stabilize_video(ffmpeg_bin, input_path, args.stabilize)
             else:
-                process_video(ffmpeg_bin, input_path, args.output)
+                process_video(
+                    ffmpeg_bin,
+                    input_path,
+                    args.output,
+                    container_only=(args.mode == "container"),
+                )
         except subprocess.CalledProcessError as e:
             handle_ffmpeg_error(e)
             sys.exit(1)
